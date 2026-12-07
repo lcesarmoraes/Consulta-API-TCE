@@ -251,6 +251,8 @@ const modules = {
       ["nome_negociante", "Credor"],
       ["numero_documento_negociante", "CNPJ/CPF"],
       ["numero_contrato", "Contrato"],
+      ["codigo_unidade_orcamentaria", "Unidade"],
+      ["nome_unidade_resultado", "Unidade orcamentaria"],
       ["valor_pagamento_resultado", "Valor"],
       ["codigo_fonte_resultado", "Fonte"],
       ["nome_fonte_resultado", "Nome da fonte"],
@@ -263,6 +265,8 @@ const modules = {
       ["codigo_conta_extraorcamentaria", "Conta"],
       ["nome_conta_extra_resultado", "Nome da conta"],
       ["codigo_orgao", "Orgao"],
+      ["codigo_unidade_orcamentaria", "Unidade"],
+      ["nome_unidade_resultado", "Unidade orcamentaria"],
       ["valor_documento_despesa_extra", "Valor"],
       ["valor_deducao_despesa_extra", "Deducao"],
       ["data_referencia_doc", "Referencia"],
@@ -757,6 +761,7 @@ async function runSearch(startIndex = Number(el.startIndex.value || 0)) {
     }
     if (state.module === "expenses") {
       state.rows = await enrichExpenseRows(state.rows);
+      state.rows = await addExpenseUnitNames(state.rows);
     }
     if (state.module === "payroll") {
       await loadPayrollLookups();
@@ -1302,6 +1307,41 @@ async function enrichExtraBudgetRows(rows) {
     codigo_orgao: String(row.codigo_orgao || "").trim(),
     nome_conta_extra_resultado: names.get(String(row.codigo_conta_extraorcamentaria)) || "",
     valor_pagamento_resultado: getExpenseValue(row),
+  }));
+}
+
+async function addExpenseUnitNames(rows) {
+  if (!rows.length) return rows;
+  const names = new Map();
+  if (el.municipality.value && el.fiscalYear.value) {
+    try {
+      setStatus("Completando unidades orcamentarias");
+      let startIndex = 0;
+      let hasNext = true;
+      while (hasNext) {
+        const url = new URL(`${API_BASE}/unidades_orcamentarias`);
+        url.searchParams.set("$format", "json");
+        url.searchParams.set("$count", String(API_PAGE_LIMIT));
+        url.searchParams.set("$start_index", String(startIndex));
+        url.searchParams.set("codigo_municipio", el.municipality.value);
+        url.searchParams.set("exercicio_orcamento", normalizeYear(el.fiscalYear.value));
+        const data = await fetchJson(url);
+        const elements = data.elements || [];
+        for (const unit of elements) {
+          const key = payrollUnitKey(unit.codigo_orgao, unit.codigo_unidade_orcamentaria);
+          if (key) names.set(key, repairText(unit.nome_unidade || "").trim());
+        }
+        hasNext = hasNextPage(data) && elements.length > 0;
+        startIndex += API_PAGE_LIMIT;
+      }
+    } catch {
+      // sem a tabela de unidades, segue mostrando so o codigo
+    }
+  }
+  return rows.map((row) => ({
+    ...row,
+    codigo_unidade_orcamentaria: trimCode(row.codigo_unidade_orcamentaria),
+    nome_unidade_resultado: names.get(payrollUnitKey(row.codigo_orgao, row.codigo_unidade_orcamentaria)) || "",
   }));
 }
 
