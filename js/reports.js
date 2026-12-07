@@ -308,7 +308,8 @@
       .map((lado) => `<w:${lado} w:val="single" w:sz="4" w:space="0" w:color="999999"/>`)
       .join("");
 
-    const linhaCab = `<w:tr>${model.headers.map((label, i) => celula(label, { b: true, bg: "E4E4E4", w: larguras[i], num: model.numericFlags[i] })).join("")}</w:tr>`;
+    // cabecalho repete em cada pagina; a linha de total e comum, sai so no fim
+    const linhaCab = `<w:tr><w:trPr><w:tblHeader/></w:trPr>${model.headers.map((label, i) => celula(label, { b: true, bg: "E4E4E4", w: larguras[i], num: model.numericFlags[i] })).join("")}</w:tr>`;
     const linhasDados = model.rows
       .map((row) => `<w:tr>${model.keys.map((key, i) => celula(displayValue(row[key], key), { w: larguras[i], num: model.numericFlags[i] })).join("")}</w:tr>`)
       .join("");

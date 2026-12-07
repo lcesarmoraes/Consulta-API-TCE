@@ -862,11 +862,11 @@ async function fetchExpenseItemRows() {
  * 5664 pagamentos lidos, so 4223 distintos). Para ler tudo, a consulta e
  * dividida por orgao e, quando o orgao passa de uma pagina, por unidade
  * orcamentaria, de modo que cada consulta caiba numa pagina so. Se mesmo a
- * unidade passar de uma pagina, pagina e remove repetidas (melhor esforco). */
+ * unidade passar de uma pagina, usa fetchAllPagesComplete. */
 async function fetchExpenseRowsChunked(baseUrl) {
   const units = await loadBudgetUnits(baseUrl.searchParams.get("exercicio_orcamento"));
   const agencies = [...new Set(units.map((unit) => unit.agency))];
-  if (!agencies.length) return dedupeRows(await fetchAllPagesParallel(baseUrl));
+  if (!agencies.length) return fetchAllPagesComplete(baseUrl);
   const rows = [];
   let done = 0;
   const progress = () => setStatus(`Buscando por orgao (${done}/${agencies.length}) - ${rows.length} registros`);
@@ -885,7 +885,7 @@ async function fetchExpenseRowsChunked(baseUrl) {
           const unitUrl = new URL(agencyUrl);
           unitUrl.searchParams.set("codigo_unidade_orcamentaria", unit.unit);
           const unitRows = await fetchPage(unitUrl, 0);
-          rows.push(...(unitRows.length < API_PAGE_LIMIT ? unitRows : dedupeRows(await fetchAllPagesParallel(unitUrl))));
+          rows.push(...(unitRows.length < API_PAGE_LIMIT ? unitRows : await fetchAllPagesComplete(unitUrl)));
         }
       }
       done += 1;
@@ -904,14 +904,22 @@ async function fetchPage(baseUrl, startIndex) {
   return (data.elements || []).map(normalizeRow);
 }
 
-function dedupeRows(rows) {
-  const seen = new Set();
-  return rows.filter((row) => {
-    const key = JSON.stringify(row);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+/** Pagina uma consulta que passa de uma pagina. A quantidade de linhas
+ * lidas ao paginar e confiavel, o conteudo nao (linhas repetem e somem).
+ * Rele todas as paginas e junta as linhas distintas ate chegar a essa
+ * quantidade, no maximo MAX_PASSES leituras. Se linhas identicas existirem
+ * de verdade na API, para no limite com o que tiver. */
+async function fetchAllPagesComplete(baseUrl) {
+  const MAX_PASSES = 6;
+  const unique = new Map();
+  let expected = 0;
+  for (let pass = 0; pass < MAX_PASSES; pass += 1) {
+    const rows = await fetchAllPagesParallel(baseUrl);
+    expected = Math.max(expected, rows.length);
+    for (const row of rows) unique.set(JSON.stringify(row), row);
+    if (unique.size >= expected) break;
+  }
+  return [...unique.values()];
 }
 
 const budgetUnitsCache = new Map();
@@ -2238,8 +2246,21 @@ function sumRows(rows, key) {
 
 function getTotalValue(row) {
   if (state.module === "payroll") return toNumber(getPayrollValue(row)) || 0;
-  const valueKey = findTotalKey([row], /valor|preco|total|saldo/i);
+  const valueKey = getTotalValueColumnKey() || findTotalKey([row], /valor|preco|total|saldo/i);
   return valueKey ? toNumber(row[valueKey]) || 0 : 0;
+}
+
+/** Coluna de valor exibida na tabela cujo total vai no rodape e no resumo:
+ * a primeira com "total" no nome (ex.: valor total do item), senao a
+ * primeira de valor que nao seja unitario, deducao ou saldo. Assim o total
+ * da tela e o mesmo da coluna "Valor" que o usuario ve e do relatorio. */
+function getTotalValueColumnKey() {
+  const keys = getColumns().map(([key]) => key);
+  return (
+    keys.find((key) => /valor/i.test(key) && /total/i.test(key)) ||
+    keys.find((key) => /valor|preco/i.test(key) && !/unitario|deducao|saldo/i.test(key)) ||
+    ""
+  );
 }
 
 function toNumber(value) {

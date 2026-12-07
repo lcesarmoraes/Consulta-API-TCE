@@ -707,6 +707,11 @@ body[data-module="revenues"] .date-range {
     text-align: right;
   }
 
+  /* total so no fim do relatorio, nao repetido em cada pagina */
+  table.print-table tfoot {
+    display: table-row-group;
+  }
+
   table.print-table tfoot td {
     font-weight: 700;
     background: #eeeeee;
