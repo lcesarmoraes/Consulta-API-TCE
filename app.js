@@ -250,8 +250,8 @@ const modules = {
       ["data_nota_pagamento", "Data pagamento"],
       ["nome_negociante", "Credor"],
       ["numero_documento_negociante", "CNPJ/CPF"],
+      ["objeto_resultado", "Objeto"],
       ["numero_contrato", "Contrato"],
-      ["codigo_unidade_orcamentaria", "Unidade"],
       ["nome_unidade_resultado", "Unidade orcamentaria"],
       ["valor_pagamento_resultado", "Valor"],
       ["codigo_fonte_resultado", "Fonte"],
@@ -265,11 +265,25 @@ const modules = {
       ["codigo_conta_extraorcamentaria", "Conta"],
       ["nome_conta_extra_resultado", "Nome da conta"],
       ["codigo_orgao", "Orgao"],
-      ["codigo_unidade_orcamentaria", "Unidade"],
       ["nome_unidade_resultado", "Unidade orcamentaria"],
       ["valor_documento_despesa_extra", "Valor"],
       ["valor_deducao_despesa_extra", "Deducao"],
       ["data_referencia_doc", "Referencia"],
+    ],
+    itemColumns: [
+      ["numero_empenho", "Empenho"],
+      ["numero_nota_fiscal", "Nota fiscal"],
+      ["data_liquidacao", "Data liquidacao"],
+      ["nome_negociante", "Credor"],
+      ["numero_documento_negociante", "CNPJ/CPF"],
+      ["objeto_resultado", "Objeto"],
+      ["numero_quantidade_comprada", "Quantidade"],
+      ["unidade_compra", "Unid."],
+      ["valor_unitario_item", "Valor unitario"],
+      ["valor_total_item", "Valor total"],
+      ["nome_unidade_resultado", "Unidade orcamentaria"],
+      ["codigo_fonte_resultado", "Fonte"],
+      ["nome_fonte_resultado", "Nome da fonte"],
     ],
   },
   works: {
@@ -457,7 +471,10 @@ function displayValue(value, key = "") {
     return `${textValue.slice(4, 6)}/${textValue.slice(0, 4)}`;
   }
   if (typeof fixed === "number") {
-    if (/valor|preco|total|saldo|quantidade/i.test(key)) return formatMoney(fixed);
+    if (/quantidade/i.test(key) && !/valor/i.test(key)) {
+      return new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 4 }).format(fixed);
+    }
+    if (/valor|preco|total|saldo/i.test(key)) return formatMoney(fixed);
     return String(fixed);
   }
   if (typeof fixed === "string" && /^\d{4}-\d{2}-\d{2}T/.test(fixed)) {
@@ -588,7 +605,10 @@ function getColumns() {
             : getPayrollColumns();
   const existing = preferred.filter(([key]) => key in first);
   if (state.module === "expenses") {
-    return getActiveEndpoint() === "despesas_extra_orcamentarias" ? modules.expenses.extraColumns : preferred;
+    const expenseEndpoint = getActiveEndpoint();
+    if (expenseEndpoint === "despesas_extra_orcamentarias") return modules.expenses.extraColumns;
+    if (expenseEndpoint === "itens_notas_fiscais") return modules.expenses.itemColumns;
+    return preferred;
   }
   if (state.module === "payroll" && existing.length >= 4) return existing;
   if (existing.length >= 3) return existing;
@@ -640,7 +660,7 @@ function buildUrl(startIndex = Number(el.startIndex.value || 0), countOverride =
     const year = normalizeYear(el.fiscalYear.value);
     const reference = overrides.expenseReference || monthToReference(el.referenceMonth.value);
     if (year) url.searchParams.set("exercicio_orcamento", year);
-    if (reference) url.searchParams.set("data_referencia_doc", reference);
+    if (reference && endpoint !== "itens_notas_fiscais") url.searchParams.set("data_referencia_doc", reference);
   }
 
   if (state.module === "works") {
@@ -749,7 +769,9 @@ async function runSearch(startIndex = Number(el.startIndex.value || 0)) {
           ? await fetchRevenueRangeRows(startIndex, fetchAllPages)
           : state.module === "bids"
             ? await fetchBidsRows(startIndex, fetchAllPages)
-            : state.module === "expenses"
+            : state.module === "expenses" && getActiveEndpoint() === "itens_notas_fiscais"
+              ? await fetchExpenseItemRows()
+              : state.module === "expenses"
               ? await fetchExpenseRangeRows(url, startIndex, fetchAllPages, useExpandedExpenseSearch)
               : await fetchSingleSearchRows(url, startIndex, fetchAllPages, useExpandedExpenseSearch);
     const data = result.data;
@@ -820,7 +842,137 @@ async function fetchBidsRows(startIndex, fetchAllPages) {
   throw ultimoErro;
 }
 
+/** Itens de notas fiscais: a API nao aceita filtro por data_referencia_doc
+ * (nem por data_liquidacao), so por municipio, exercicio e orgao. Busca o
+ * exercicio inteiro e filtra aqui pelo mes da liquidacao dentro do periodo
+ * pedido. Em municipios grandes sao dezenas de paginas. */
+async function fetchExpenseItemRows() {
+  const months = new Set(getExpenseReferenceMonths().map(monthToReference));
+  const baseUrl = buildUrl(0, String(API_PAGE_LIMIT));
+  const rows = await fetchExpenseRowsChunked(baseUrl);
+  const filtered = rows
+    .map((row) => ({ ...row, data_emissao_empenho: row.data_emissao_empenho || row.data_emissao }))
+    .filter((row) => !months.size || months.has(referenceFromDate(row.data_liquidacao)));
+  return { data: { elements: filtered, links: [] }, rows: filtered };
+}
+
+/** A API nao devolve as paginas numa ordem estavel em varios documentos de
+ * despesa (notas de pagamento, notas fiscais, itens, extraorcamentarias):
+ * ao paginar, linhas se repetem e outras somem (medido em Fortaleza 03/2024:
+ * 5664 pagamentos lidos, so 4223 distintos). Para ler tudo, a consulta e
+ * dividida por orgao e, quando o orgao passa de uma pagina, por unidade
+ * orcamentaria, de modo que cada consulta caiba numa pagina so. Se mesmo a
+ * unidade passar de uma pagina, pagina e remove repetidas (melhor esforco). */
+async function fetchExpenseRowsChunked(baseUrl) {
+  const units = await loadBudgetUnits(baseUrl.searchParams.get("exercicio_orcamento"));
+  const agencies = [...new Set(units.map((unit) => unit.agency))];
+  if (!agencies.length) return dedupeRows(await fetchAllPagesParallel(baseUrl));
+  const rows = [];
+  let done = 0;
+  const progress = () => setStatus(`Buscando por orgao (${done}/${agencies.length}) - ${rows.length} registros`);
+  progress();
+  await mapWithLimit(
+    agencies,
+    6,
+    async (agency) => {
+      const agencyUrl = new URL(baseUrl);
+      agencyUrl.searchParams.set("codigo_orgao", agency);
+      const first = await fetchPage(agencyUrl, 0);
+      if (first.length < API_PAGE_LIMIT) {
+        rows.push(...first);
+      } else {
+        for (const unit of units.filter((item) => item.agency === agency)) {
+          const unitUrl = new URL(agencyUrl);
+          unitUrl.searchParams.set("codigo_unidade_orcamentaria", unit.unit);
+          const unitRows = await fetchPage(unitUrl, 0);
+          rows.push(...(unitRows.length < API_PAGE_LIMIT ? unitRows : dedupeRows(await fetchAllPagesParallel(unitUrl))));
+        }
+      }
+      done += 1;
+      progress();
+    },
+    { rethrow: true },
+  );
+  return rows;
+}
+
+async function fetchPage(baseUrl, startIndex) {
+  const url = new URL(baseUrl);
+  url.searchParams.set("$count", String(API_PAGE_LIMIT));
+  url.searchParams.set("$start_index", String(startIndex));
+  const data = await fetchJson(url);
+  return (data.elements || []).map(normalizeRow);
+}
+
+function dedupeRows(rows) {
+  const seen = new Set();
+  return rows.filter((row) => {
+    const key = JSON.stringify(row);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+const budgetUnitsCache = new Map();
+
+async function loadBudgetUnits(year) {
+  const key = `${el.municipality.value}|${year}`;
+  if (budgetUnitsCache.has(key)) return budgetUnitsCache.get(key);
+  const url = new URL(`${API_BASE}/unidades_orcamentarias`);
+  url.searchParams.set("$format", "json");
+  url.searchParams.set("codigo_municipio", el.municipality.value);
+  url.searchParams.set("exercicio_orcamento", year);
+  const units = (await fetchAllPagesParallel(url, null, 2))
+    .map((unit) => ({
+      agency: String(unit.codigo_orgao || "").trim(),
+      unit: String(unit.codigo_unidade_orcamentaria || "").trim(),
+    }))
+    .filter((unit, index, all) => unit.agency && unit.unit && all.findIndex((other) => other.agency === unit.agency && other.unit === unit.unit) === index);
+  budgetUnitsCache.set(key, units);
+  return units;
+}
+
+/** Le todas as paginas de uma consulta, varias ao mesmo tempo. Para no
+ * primeiro lote em que alguma pagina venha incompleta. */
+async function fetchAllPagesParallel(baseUrl, onProgress, parallel = 6) {
+  const rows = [];
+  let start = 0;
+  for (;;) {
+    const starts = Array.from({ length: parallel }, (_, i) => start + i * API_PAGE_LIMIT);
+    const pages = await Promise.all(
+      starts.map((startIndex) => {
+        const url = new URL(baseUrl);
+        url.searchParams.set("$count", String(API_PAGE_LIMIT));
+        url.searchParams.set("$start_index", String(startIndex));
+        return fetchJson(url);
+      }),
+    );
+    let done = false;
+    for (const data of pages) {
+      const elements = data.elements || [];
+      rows.push(...elements.map(normalizeRow));
+      if (elements.length < API_PAGE_LIMIT) done = true;
+    }
+    if (onProgress) onProgress(rows.length);
+    if (done) return rows;
+    start += parallel * API_PAGE_LIMIT;
+  }
+}
+
 async function fetchExpenseRangeRows(url, startIndex, fetchAllPages, useExpandedExpenseSearch) {
+  if (fetchAllPages && startIndex === 0) {
+    const references = getExpenseReferenceMonths().map(monthToReference);
+    const allRows = [];
+    for (const reference of references) {
+      setStatus(`Buscando ${displayValue(reference, "data_referencia_doc")}`);
+      allRows.push(...(await fetchExpenseRowsChunked(buildUrl(0, String(API_PAGE_LIMIT), { expenseReference: reference }))));
+    }
+    return {
+      data: { elements: allRows, links: [], rangeReferences: references.length > 1 ? references : undefined },
+      rows: allRows,
+    };
+  }
   const referenceMonths = getExpenseReferenceMonths();
   if (referenceMonths.length <= 1) {
     return fetchSingleSearchRows(url, startIndex, fetchAllPages, useExpandedExpenseSearch);
@@ -1349,77 +1501,110 @@ async function enrichExpenseRows(rows) {
   if (!rows.length) return rows;
   const endpoint = getActiveEndpoint();
   if (endpoint === "despesas_extra_orcamentarias") return enrichExtraBudgetRows(rows);
-  const enriched = rows.map((row) => ({
+  const finish = (row) => ({
     ...row,
     valor_pagamento_resultado: getExpenseValue(row),
+    numero_documento_negociante: formatCreditorDocument(row.numero_documento_negociante),
+    objeto_resultado:
+      endpoint === "itens_notas_fiscais"
+        ? String(row.descricao_item || "").trim() || row.descricao_historico_empenho || ""
+        : row.descricao_historico_empenho || "",
     codigo_fonte_resultado: formatSourceCode(row),
     nome_fonte_resultado: getSourceName(row),
-  }));
+  });
 
-  if (endpoint === "notas_empenhos") {
-    return enriched.map((row) => ({
-      ...row,
-      numero_documento_negociante: formatCreditorDocument(row.numero_documento_negociante),
-    }));
-  }
-
-  const needsCreditor = enriched.some((row) => !row.nome_negociante || !row.numero_documento_negociante);
-  if (!needsCreditor || !el.municipality.value || !el.fiscalYear.value || !el.referenceMonth.value) return enriched;
+  if (endpoint === "notas_empenhos" || !el.municipality.value) return rows.map(finish);
 
   try {
-    setStatus("Completando credores");
-    const references = new Set(getExpenseReferenceMonths().map(monthToReference));
-    for (const row of enriched) {
-      const emittedReference = referenceFromDate(row.data_emissao_empenho);
-      if (emittedReference) references.add(emittedReference);
-    }
-    const empenhos = [];
-    for (const reference of references) {
-      const url = new URL(`${API_BASE}/notas_empenhos`);
-      url.searchParams.set("$format", "json");
-      url.searchParams.set("$count", "1000");
-      url.searchParams.set("$start_index", "0");
-      url.searchParams.set("codigo_municipio", el.municipality.value);
-      url.searchParams.set("exercicio_orcamento", normalizeYear(el.fiscalYear.value));
-      url.searchParams.set("data_referencia_doc", reference);
-      const data = await fetchJson(url);
-      empenhos.push(...(data.elements || []).map(normalizeRow));
-    }
+    const empenhos = await fetchEmpenhosForRows(rows);
     const byKey = new Map();
-    for (const empenho of empenhos) {
-      byKey.set(expenseJoinKey(empenho), empenho);
-    }
-    return enriched.map((row) => {
-      const empenho = byKey.get(expenseJoinKey(row));
-      if (!empenho) return row;
-      const merged = {
+    for (const empenho of empenhos) byKey.set(empenhoKey(empenho), empenho);
+    return rows.map((row) => {
+      const empenho = byKey.get(empenhoKey(row));
+      if (!empenho) return finish(row);
+      const rowDocument = String(row.numero_documento_negociante || "").trim();
+      const rowDocumentReadable = /^[\d.\-\/\s]+$/.test(rowDocument) && [11, 14].includes(onlyDigits(rowDocument).length);
+      return finish({
         ...row,
         nome_negociante: row.nome_negociante || empenho.nome_negociante,
-        numero_documento_negociante:
-          row.numero_documento_negociante || empenho.numero_documento_negociante,
+        // notas fiscais trazem o CNPJ do emitente cifrado; o do empenho e legivel
+        numero_documento_negociante: rowDocumentReadable ? row.numero_documento_negociante : empenho.numero_documento_negociante,
         codigo_tipo_negociante: row.codigo_tipo_negociante || empenho.codigo_tipo_negociante,
-        descricao_historico_empenho:
-          row.descricao_historico_empenho || empenho.descricao_historico_empenho,
+        descricao_historico_empenho: row.descricao_historico_empenho || empenho.descricao_historico_empenho,
         valor_empenhado: row.valor_empenhado || empenho.valor_empenhado,
         tipo_fonte: row.tipo_fonte || empenho.tipo_fonte,
         codigo_fonte: row.codigo_fonte || empenho.codigo_fonte,
         cd_complem_fonte: row.cd_complem_fonte || empenho.cd_complem_fonte,
         numero_contrato: row.numero_contrato || empenho.numero_contrato,
         data_contrato: row.data_contrato || empenho.data_contrato,
-      };
-      return {
-        ...merged,
-        numero_documento_negociante: formatCreditorDocument(merged.numero_documento_negociante),
-        codigo_fonte_resultado: formatSourceCode(merged),
-        nome_fonte_resultado: getSourceName(merged),
-      };
+      });
     });
   } catch {
-    return enriched.map((row) => ({
-      ...row,
-      numero_documento_negociante: formatCreditorDocument(row.numero_documento_negociante),
-    }));
+    return rows.map(finish);
   }
+}
+
+/** Chave de ligacao documento -> empenho. Nao usa exercicio_orcamento: um
+ * pagamento de 2024 pode ser de empenho de 2023 (restos a pagar); o ano ja
+ * esta na data de emissao. */
+function empenhoKey(row) {
+  return [
+    String(row.codigo_orgao || "").trim(),
+    String(row.codigo_unidade_orcamentaria || "").trim(),
+    String(row.numero_empenho || row.numero_nota_empenho || "").trim(),
+    String(row.data_emissao_empenho || "").slice(0, 10),
+  ].join("|");
+}
+
+const empenhoCache = new Map();
+
+/** Busca todas as notas de empenho necessarias para completar as linhas.
+ * A API nao filtra por numero de empenho; busca o mes de referencia inteiro
+ * (exercicio + data_referencia_doc), com varias paginas em paralelo.
+ * Assume que o empenho foi informado no mes da emissao (mesma premissa
+ * usada antes). */
+async function fetchEmpenhosForRows(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const reference = referenceFromDate(row.data_emissao_empenho);
+    if (!reference) continue;
+    const year = `${reference.slice(0, 4)}00`;
+    const key = [el.municipality.value, year, reference].join("|");
+    if (!groups.has(key)) groups.set(key, { year, reference });
+  }
+  const pending = [...groups.entries()].filter(([key]) => !empenhoCache.has(key));
+  let done = groups.size - pending.length;
+  setStatus(`Completando empenhos (${done}/${groups.size} meses)`);
+  await mapWithLimit(pending, 2, async ([key, group]) => {
+    const url = new URL(`${API_BASE}/notas_empenhos`);
+    url.searchParams.set("$format", "json");
+    url.searchParams.set("codigo_municipio", el.municipality.value);
+    url.searchParams.set("exercicio_orcamento", group.year);
+    url.searchParams.set("data_referencia_doc", group.reference);
+    empenhoCache.set(key, await fetchAllPagesParallel(url, null, 4));
+    done += 1;
+    setStatus(`Completando empenhos (${done}/${groups.size} meses)`);
+  });
+  return [...groups.keys()].flatMap((key) => empenhoCache.get(key) || []);
+}
+
+async function mapWithLimit(items, limit, fn, { rethrow = false } = {}) {
+  let next = 0;
+  let firstError = null;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length && !firstError) {
+      const item = items[next];
+      next += 1;
+      try {
+        await fn(item);
+      } catch (error) {
+        // sem rethrow: um grupo que falhar fica sem complemento; os demais seguem
+        if (rethrow) firstError = error;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (firstError) throw firstError;
 }
 
 function contractJoinKey(row) {

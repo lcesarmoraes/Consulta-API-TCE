@@ -13,6 +13,8 @@
   "use strict";
 
   const NUM_RE = /valor|preco|total|saldo|quantidade/i;
+  const WIDE_RE = /objeto|historico|descricao/i;
+  const NAME_RE = /^nome_|negociante|credor|contratado/i;
 
   function escapeHtml(value) {
     return String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -117,7 +119,20 @@
     };
   }
 
+  /** Largura de cada coluna em %: texto longo vale 4, nomes 2, valores 1,5, o resto 1. */
+  function pesosColunas(model) {
+    const pesos = model.keys.map((key) => (WIDE_RE.test(key) ? 4 : NAME_RE.test(key) ? 2 : NUM_RE.test(key) ? 1.5 : 1));
+    const soma = pesos.reduce((a, b) => a + b, 0);
+    return pesos.map((p) => (100 * p) / soma);
+  }
+
+  function formatarTotal(model, key) {
+    const total = somarColuna(model, key);
+    return total === "" ? "" : new Intl.NumberFormat("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(total);
+  }
+
   function somarColuna(model, key) {
+    if (/unitario/i.test(key)) return ""; // somar preco unitario nao faz sentido
     return model.rows.reduce((total, row) => total + toNumber(row[key]), 0);
   }
 
@@ -137,6 +152,16 @@
 
     const table = document.createElement("table");
     table.className = "print-table";
+    // larguras fixas proporcionais (ver pesosColunas), para a tabela nunca
+    // passar da largura da pagina; o texto quebra dentro da celula
+    const colgroup = document.createElement("colgroup");
+    pesosColunas(model).forEach((pct) => {
+      const col = document.createElement("col");
+      col.style.width = `${pct}%`;
+      colgroup.appendChild(col);
+    });
+    table.appendChild(colgroup);
+    if (model.keys.length > 10) table.classList.add("print-table-compact");
     const thead = document.createElement("thead");
     const trh = document.createElement("tr");
     model.headers.forEach((label, i) => {
@@ -167,7 +192,7 @@
       model.keys.forEach((key, i) => {
         const td = document.createElement("td");
         if (model.numericFlags[i]) {
-          td.textContent = new Intl.NumberFormat("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(somarColuna(model, key));
+          td.textContent = formatarTotal(model, key);
           td.classList.add("num");
         } else if (i === 0) {
           td.textContent = "TOTAL";
@@ -277,25 +302,24 @@
   }
 
   function tabelaDocx(model) {
-    const n = model.headers.length;
-    const w = Math.max(600, Math.floor(USABLE_W / n));
-    const grid = `<w:tblGrid>${model.headers.map(() => `<w:gridCol w:w="${w}"/>`).join("")}</w:tblGrid>`;
+    const larguras = pesosColunas(model).map((pct) => Math.max(600, Math.floor((USABLE_W * pct) / 100)));
+    const grid = `<w:tblGrid>${larguras.map((w) => `<w:gridCol w:w="${w}"/>`).join("")}</w:tblGrid>`;
     const bordas = ["top", "left", "bottom", "right", "insideH", "insideV"]
       .map((lado) => `<w:${lado} w:val="single" w:sz="4" w:space="0" w:color="999999"/>`)
       .join("");
 
-    const linhaCab = `<w:tr>${model.headers.map((label, i) => celula(label, { b: true, bg: "E4E4E4", w, num: model.numericFlags[i] })).join("")}</w:tr>`;
+    const linhaCab = `<w:tr>${model.headers.map((label, i) => celula(label, { b: true, bg: "E4E4E4", w: larguras[i], num: model.numericFlags[i] })).join("")}</w:tr>`;
     const linhasDados = model.rows
-      .map((row) => `<w:tr>${model.keys.map((key, i) => celula(displayValue(row[key], key), { w, num: model.numericFlags[i] })).join("")}</w:tr>`)
+      .map((row) => `<w:tr>${model.keys.map((key, i) => celula(displayValue(row[key], key), { w: larguras[i], num: model.numericFlags[i] })).join("")}</w:tr>`)
       .join("");
     let linhaTotal = "";
     if (model.numericFlags.some(Boolean)) {
       linhaTotal = `<w:tr>${model.keys
         .map((key, i) =>
-          celula(model.numericFlags[i] ? new Intl.NumberFormat("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(somarColuna(model, key)) : i === 0 ? "TOTAL" : "", {
+          celula(model.numericFlags[i] ? formatarTotal(model, key) : i === 0 ? "TOTAL" : "", {
             b: true,
             bg: "EDEDED",
-            w,
+            w: larguras[i],
             num: model.numericFlags[i],
           }),
         )
