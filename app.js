@@ -782,7 +782,9 @@ async function runSearch(startIndex = Number(el.startIndex.value || 0)) {
       state.rows = await enrichContractRows(state.rows);
     }
     if (state.module === "expenses") {
-      state.rows = await enrichExpenseRows(state.rows);
+      const kept = state.rows.filter((row) => !isReversedExpense(row));
+      state.excludedReversals = state.rows.length - kept.length;
+      state.rows = await enrichExpenseRows(kept);
       state.rows = await addExpenseUnitNames(state.rows);
     }
     if (state.module === "payroll") {
@@ -1683,6 +1685,16 @@ function expenseJoinKey(row) {
   ].join("|");
 }
 
+/** Lancamento desfeito (estornado). Nos dados do SIM o lancamento original
+ * fica marcado como estornado e o valor correto e lancado de novo depois,
+ * em outra linha nao estornada (conferido em liquidacoes e despesas
+ * extraorcamentarias de Fortaleza, 2024). Por isso a linha estornada sai da
+ * lista: soma-la contaria o mesmo valor duas vezes. */
+function isReversedExpense(row) {
+  const flag = row.status_estornado ?? row.estado_de_estornado ?? row.status_estorno_despesa_extra;
+  return flag === true || flag === 1 || flag === "1" || flag === "S";
+}
+
 function getExpenseValue(row) {
   return (
     row.valor_nota_pagamento ??
@@ -1942,6 +1954,12 @@ function renderSummary(data) {
     if (reference) {
       const item = document.createElement("span");
       item.textContent = `Referencia ${reference}`;
+      el.summaryRow.append(item);
+    }
+    if (state.excludedReversals) {
+      const item = document.createElement("span");
+      item.textContent = `${state.excludedReversals} estornado(s) excluido(s)`;
+      item.title = "Lancamentos marcados como estornados pela API nao entram na lista nem nos totais";
       el.summaryRow.append(item);
     }
   }
@@ -2369,6 +2387,7 @@ function setModule(module) {
   state.rows = [];
   state.filteredRows = [];
   state.columnFilters = {};
+  state.excludedReversals = 0;
   state.lastData = null;
   el.exportButton.disabled = true;
   el.previousButton.disabled = true;

@@ -50,8 +50,10 @@
       }
       items.push(`${label ? label.textContent : input.id}: ${value}`);
     });
-    Object.entries((window.state || {}).columnFilters || {}).forEach(([key, values]) => {
-      if (values && values.size) items.push(`${labelize(key)} (coluna): ${[...values].join(", ")}`);
+    // state e declarado com const em app.js: e global, mas nao fica em window
+    const rotulos = new Map(getColumns());
+    Object.entries(state.columnFilters || {}).forEach(([key, values]) => {
+      if (values && values.size) items.push(`${rotulos.get(key) || labelize(key)} (coluna): ${[...values].join(", ")}`);
     });
     return items;
   }
@@ -109,7 +111,11 @@
     return {
       appTitle: "Busca TCE-CE",
       sectionTitle: mod.title,
-      filtros: getAppliedFilters(),
+      filtros: getAppliedFilters().concat(
+        state.module === "expenses" && state.excludedReversals
+          ? [`Estornados excluidos: ${state.excludedReversals}`]
+          : [],
+      ),
       headers: columnDefs.map(([, label]) => label),
       keys: columnDefs.map(([key]) => key),
       numericFlags,
