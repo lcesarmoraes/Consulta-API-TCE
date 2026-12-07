@@ -488,6 +488,7 @@ tr.result-row:hover {
 
 .clamp {
   display: -webkit-box;
+  min-width: 260px;
   max-width: 560px;
   overflow: hidden;
   -webkit-box-orient: vertical;
@@ -676,6 +677,7 @@ body[data-module="revenues"] .date-range {
     width: 100%;
     margin-top: 10px;
     border-collapse: collapse;
+    table-layout: fixed;
     font-size: 10px;
   }
 
@@ -685,6 +687,15 @@ body[data-module="revenues"] .date-range {
     padding: 3px 6px;
     text-align: left;
     vertical-align: top;
+    overflow-wrap: anywhere;
+    font-size: 10px;
+    line-height: 1.3;
+  }
+
+  table.print-table-compact th,
+  table.print-table-compact td {
+    padding: 2px 3px;
+    font-size: 8px;
   }
 
   table.print-table th {
@@ -694,7 +705,6 @@ body[data-module="revenues"] .date-range {
   table.print-table td.num,
   table.print-table th.num {
     text-align: right;
-    white-space: nowrap;
   }
 
   table.print-table tfoot td {
