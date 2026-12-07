@@ -451,13 +451,32 @@ function setStatus(message) {
   el.apiStatus.textContent = message;
 }
 
+// Caracteres do Windows-1252 nas posicoes 0x80-0x9F (ex.: "Ç" em UTF-8
+// lido como Windows-1252 vira "Ã‡").
+const CP1252_BYTES = Object.fromEntries(
+  [..."€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ"].map((char, index) => [
+    char,
+    [0x80, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8e, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9e, 0x9f][index],
+  ]),
+);
+
+/** Conserta texto UTF-8 lido como Latin-1/Windows-1252 ("AQUISIÃ‡ÃƒO" -> "AQUISIÇÃO").
+ * So converte se o resultado for UTF-8 valido: texto ja correto com "Ã"
+ * ("CONCESSÃO") nao forma UTF-8 valido e fica como esta. Antes a conversao
+ * era feita sempre e trocava as letras acentuadas por "�". */
 function repairText(value) {
   if (typeof value !== "string") return value;
   const trimmed = value.trim();
   if (!/[ÃÂ]/.test(trimmed)) return trimmed;
+  const bytes = [];
+  for (const char of trimmed) {
+    const code = char.charCodeAt(0);
+    const byte = code <= 255 ? code : CP1252_BYTES[char];
+    if (byte === undefined) return trimmed;
+    bytes.push(byte);
+  }
   try {
-    const bytes = Uint8Array.from([...trimmed].map((char) => char.charCodeAt(0) & 255));
-    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes));
   } catch {
     return trimmed;
   }
@@ -2040,6 +2059,11 @@ function createColumnFilter(key, columns) {
 
   const list = document.createElement("div");
   list.className = "column-filter-list";
+  const noMatch = document.createElement("div");
+  noMatch.className = "column-filter-empty";
+  noMatch.textContent = "Nenhuma opcao contem o termo digitado";
+  noMatch.hidden = true;
+
   let optionControls = [];
   let options = [];
 
@@ -2052,10 +2076,18 @@ function createColumnFilter(key, columns) {
   }
 
   function applyOptionSearch() {
-    const term = search.value.trim().toLocaleLowerCase("pt-BR");
+    const term = normalizeSearchText(search.value.trim());
+    let visible = 0;
     optionControls.forEach(({ item, option }) => {
-      item.hidden = term ? !option.toLocaleLowerCase("pt-BR").includes(term) : false;
+      item.hidden = term ? !normalizeSearchText(option).includes(term) : false;
+      if (!item.hidden) visible += 1;
     });
+    noMatch.hidden = !term || visible > 0 || !optionControls.length;
+  }
+
+  // "Marcar todos" com busca digitada marca so as opcoes que aparecem
+  function visibleOptions() {
+    return optionControls.filter(({ item }) => !item.hidden);
   }
 
   function renderColumnFilterOptions() {
@@ -2063,6 +2095,7 @@ function createColumnFilter(key, columns) {
     options = getColumnFilterOptions(key);
     optionControls = [];
     list.innerHTML = "";
+    list.append(noMatch);
 
     options.forEach((option) => {
       const item = document.createElement("label");
@@ -2100,11 +2133,13 @@ function createColumnFilter(key, columns) {
   });
 
   selectAll.addEventListener("click", () => {
-    const next = new Set(options);
-    setColumnSelection(key, next);
-    optionControls.forEach(({ checkbox }) => {
+    const shown = visibleOptions();
+    const next = new Set(getColumnSelection(key));
+    shown.forEach(({ checkbox, option }) => {
+      next.add(option);
       checkbox.checked = true;
     });
+    setColumnSelection(key, next);
     refreshFilteredResults();
   });
 
@@ -2120,6 +2155,14 @@ function createColumnFilter(key, columns) {
   wrapper.append(button, panel);
   renderColumnFilterOptions();
   return wrapper;
+}
+
+/** Minusculas e sem acentos, para buscar "camara" e achar "Câmara". */
+function normalizeSearchText(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLocaleLowerCase("pt-BR");
 }
 
 function updateColumnFilterButton(button, key) {
