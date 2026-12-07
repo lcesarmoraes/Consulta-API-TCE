@@ -443,6 +443,12 @@ td {
   text-transform: none;
 }
 
+/* display: grid acima anularia o atributo hidden usado pela busca da lista */
+.column-filter-option[hidden],
+.column-filter-empty[hidden] {
+  display: none;
+}
+
 .column-filter-option:hover {
   background: var(--panel-strong);
 }

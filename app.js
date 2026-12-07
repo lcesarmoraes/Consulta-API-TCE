@@ -451,13 +451,32 @@ function setStatus(message) {
   el.apiStatus.textContent = message;
 }
 
+// Caracteres do Windows-1252 nas posicoes 0x80-0x9F (ex.: "Ç" em UTF-8
+// lido como Windows-1252 vira "Ã‡").
+const CP1252_BYTES = Object.fromEntries(
+  [..."€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ"].map((char, index) => [
+    char,
+    [0x80, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8e, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9e, 0x9f][index],
+  ]),
+);
+
+/** Conserta texto UTF-8 lido como Latin-1/Windows-1252 ("AQUISIÃ‡ÃƒO" -> "AQUISIÇÃO").
+ * So converte se o resultado for UTF-8 valido: texto ja correto com "Ã"
+ * ("CONCESSÃO") nao forma UTF-8 valido e fica como esta. Antes a conversao
+ * era feita sempre e trocava as letras acentuadas por "�". */
 function repairText(value) {
   if (typeof value !== "string") return value;
   const trimmed = value.trim();
   if (!/[ÃÂ]/.test(trimmed)) return trimmed;
+  const bytes = [];
+  for (const char of trimmed) {
+    const code = char.charCodeAt(0);
+    const byte = code <= 255 ? code : CP1252_BYTES[char];
+    if (byte === undefined) return trimmed;
+    bytes.push(byte);
+  }
   try {
-    const bytes = Uint8Array.from([...trimmed].map((char) => char.charCodeAt(0) & 255));
-    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes));
   } catch {
     return trimmed;
   }
@@ -1807,8 +1826,11 @@ function applyTextFilter() {
   state.filteredRows = state.rows.filter((row) => rowMatchesFilterContext(row, context));
 }
 
+// Busca sem diferenciar acentos: "camara" encontra "Câmara"
+const DIACRITICS = /[\u0300-\u036f]/g;
+
 function getFilterContext({ omittedColumnKey = "" } = {}) {
-  const term = el.textSearch.value.trim().toLocaleLowerCase("pt-BR");
+  const term = el.textSearch.value.trim().normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR");
   const columnFilters = Object.entries(state.columnFilters)
     .map(([key, values]) => [key, values instanceof Set ? values : new Set(values || [])])
     .filter(([key]) => key !== omittedColumnKey)
@@ -1818,24 +1840,35 @@ function getFilterContext({ omittedColumnKey = "" } = {}) {
     term,
     columnFilters,
     documentTerm: onlyDigits(el.creditorDocument?.value || ""),
-    creditorTerm: (el.creditorName?.value || "").trim().toLocaleLowerCase("pt-BR"),
-    numberTerm: (el.expenseNumber?.value || "").trim().toLocaleLowerCase("pt-BR"),
+    creditorTerm: (el.creditorName?.value || "").trim().normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR"),
+    numberTerm: (el.expenseNumber?.value || "").trim().normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR"),
     payrollCompetenceTerms: new Set(getPayrollCompetenceMonths().map(monthToReference)),
-    payrollTypeTerm: (el.payrollType?.value || "").trim().toLocaleLowerCase("pt-BR"),
-    payrollAgencyTerm: (el.payrollAgency?.value || "").trim().toLocaleLowerCase("pt-BR"),
-    payrollUnitTerm: (el.payrollUnit?.value || "").trim().toLocaleLowerCase("pt-BR"),
-    payrollBondTerm: (el.payrollBond?.value || "").trim().toLocaleLowerCase("pt-BR"),
+    payrollTypeTerm: (el.payrollType?.value || "").trim().normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR"),
+    payrollAgencyTerm: (el.payrollAgency?.value || "").trim().normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR"),
+    payrollUnitTerm: (el.payrollUnit?.value || "").trim().normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR"),
+    payrollBondTerm: (el.payrollBond?.value || "").trim().normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR"),
     payrollDocumentTerm: onlyDigits(el.payrollServerDocument?.value || ""),
-    payrollServerTerm: (el.payrollServerName?.value || "").trim().toLocaleLowerCase("pt-BR"),
+    payrollServerTerm: (el.payrollServerName?.value || "").trim().normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR"),
   };
 }
 
+// Texto de busca de cada linha (todos os campos, sem acento, minusculo),
+// calculado uma vez: refazer isso a cada letra digitada deixava a busca lenta.
+const rowSearchTextCache = new WeakMap();
+
+function getRowSearchText(row) {
+  let text = rowSearchTextCache.get(row);
+  if (text === undefined) {
+    text = Object.values(row)
+      .map((value) => normalizeSearchText(displayValue(value)))
+      .join("\u0001");
+    rowSearchTextCache.set(row, text);
+  }
+  return text;
+}
+
 function rowMatchesFilterContext(row, context) {
-  const matchesGeneral =
-    !context.term ||
-    Object.values(row).some((value) =>
-      displayValue(value).toLocaleLowerCase("pt-BR").includes(context.term),
-    );
+  const matchesGeneral = !context.term || getRowSearchText(row).includes(context.term);
   const matchesDocument =
     state.module !== "expenses" ||
     !context.documentTerm ||
@@ -1844,7 +1877,7 @@ function rowMatchesFilterContext(row, context) {
     state.module !== "expenses" ||
     !context.creditorTerm ||
     String(row.nome_negociante || row.nome_credor_despesa_extra || row.nome_emitente || "")
-      .toLocaleLowerCase("pt-BR")
+      .normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR")
       .includes(context.creditorTerm);
   const matchesNumber =
     state.module !== "expenses" ||
@@ -1858,7 +1891,7 @@ function rowMatchesFilterContext(row, context) {
       row.numero_nota_fiscal,
     ]
       .filter(Boolean)
-      .some((value) => String(value).toLocaleLowerCase("pt-BR").includes(context.numberTerm));
+      .some((value) => String(value).normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR").includes(context.numberTerm));
   const matchesPayrollCompetence =
     state.module !== "payroll" ||
     !context.payrollCompetenceTerms.size ||
@@ -1866,24 +1899,24 @@ function rowMatchesFilterContext(row, context) {
   const matchesPayrollType =
     state.module !== "payroll" ||
     !context.payrollTypeTerm ||
-    String(row.tipo_folha || "").toLocaleLowerCase("pt-BR").includes(context.payrollTypeTerm);
+    String(row.tipo_folha || "").normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR").includes(context.payrollTypeTerm);
   const matchesPayrollAgency =
     state.module !== "payroll" ||
     !context.payrollAgencyTerm ||
     [row.codigo_orgao, row.nome_orgao_resultado]
       .filter(Boolean)
-      .some((value) => String(value).toLocaleLowerCase("pt-BR").includes(context.payrollAgencyTerm));
+      .some((value) => String(value).normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR").includes(context.payrollAgencyTerm));
   const matchesPayrollUnit =
     state.module !== "payroll" ||
     !context.payrollUnitTerm ||
     [row.codigo_unidade_orcamentaria, row.nome_unidade_resultado]
       .filter(Boolean)
-      .some((value) => String(value).toLocaleLowerCase("pt-BR").includes(context.payrollUnitTerm));
+      .some((value) => String(value).normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR").includes(context.payrollUnitTerm));
   const matchesPayrollBond =
     state.module !== "payroll" ||
     !context.payrollBondTerm ||
     String(row.codigo_vinculo || row.tipo_vinculo || "")
-      .toLocaleLowerCase("pt-BR")
+      .normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR")
       .includes(context.payrollBondTerm);
   const matchesPayrollDocument =
     state.module !== "payroll" ||
@@ -1892,7 +1925,7 @@ function rowMatchesFilterContext(row, context) {
   const matchesPayrollServer =
     state.module !== "payroll" ||
     !context.payrollServerTerm ||
-    getPayrollServerName(row).toLocaleLowerCase("pt-BR").includes(context.payrollServerTerm);
+    getPayrollServerName(row).normalize("NFD").replace(DIACRITICS, "").toLocaleLowerCase("pt-BR").includes(context.payrollServerTerm);
   const matchesColumnFilters = context.columnFilters.every(([key, value]) =>
     value.has(displayValue(row[key], key)),
   );
@@ -2040,6 +2073,11 @@ function createColumnFilter(key, columns) {
 
   const list = document.createElement("div");
   list.className = "column-filter-list";
+  const noMatch = document.createElement("div");
+  noMatch.className = "column-filter-empty";
+  noMatch.textContent = "Nenhuma opcao contem o termo digitado";
+  noMatch.hidden = true;
+
   let optionControls = [];
   let options = [];
 
@@ -2052,10 +2090,18 @@ function createColumnFilter(key, columns) {
   }
 
   function applyOptionSearch() {
-    const term = search.value.trim().toLocaleLowerCase("pt-BR");
+    const term = normalizeSearchText(search.value.trim());
+    let visible = 0;
     optionControls.forEach(({ item, option }) => {
-      item.hidden = term ? !option.toLocaleLowerCase("pt-BR").includes(term) : false;
+      item.hidden = term ? !normalizeSearchText(option).includes(term) : false;
+      if (!item.hidden) visible += 1;
     });
+    noMatch.hidden = !term || visible > 0 || !optionControls.length;
+  }
+
+  // "Marcar todos" com busca digitada marca so as opcoes que aparecem
+  function visibleOptions() {
+    return optionControls.filter(({ item }) => !item.hidden);
   }
 
   function renderColumnFilterOptions() {
@@ -2063,6 +2109,7 @@ function createColumnFilter(key, columns) {
     options = getColumnFilterOptions(key);
     optionControls = [];
     list.innerHTML = "";
+    list.append(noMatch);
 
     options.forEach((option) => {
       const item = document.createElement("label");
@@ -2100,11 +2147,13 @@ function createColumnFilter(key, columns) {
   });
 
   selectAll.addEventListener("click", () => {
-    const next = new Set(options);
-    setColumnSelection(key, next);
-    optionControls.forEach(({ checkbox }) => {
+    const shown = visibleOptions();
+    const next = new Set(getColumnSelection(key));
+    shown.forEach(({ checkbox, option }) => {
+      next.add(option);
       checkbox.checked = true;
     });
+    setColumnSelection(key, next);
     refreshFilteredResults();
   });
 
@@ -2118,8 +2167,18 @@ function createColumnFilter(key, columns) {
 
   panel.append(search, actions, list);
   wrapper.append(button, panel);
-  renderColumnFilterOptions();
+  // a lista de opcoes so e montada ao abrir o filtro (ver o clique no botao);
+  // monta-la para todas as colunas a cada letra digitada era o mais lento
+  updateColumnFilterButton(button, key);
   return wrapper;
+}
+
+/** Minusculas e sem acentos, para buscar "camara" e achar "Câmara". */
+function normalizeSearchText(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(DIACRITICS, "")
+    .toLocaleLowerCase("pt-BR");
 }
 
 function updateColumnFilterButton(button, key) {
